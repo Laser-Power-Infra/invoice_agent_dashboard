@@ -11,6 +11,7 @@ import compression from 'compression';
 import mysql from 'mysql2/promise';
 import crypto from 'crypto';
 import zlib from 'zlib';
+import { initPipeline, enqueue as enqueuePipeline, pipelineStatus, listRuns as listPipelineRuns, getRun as getPipelineRun } from './pipeline/service.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -852,6 +853,10 @@ app.post('/upload', (req, res, next) => {
     });
 
     console.log(`Uploaded: ${req.file.originalname} (${driveRes.data.id})`);
+    // Start invoice processing right away (the Drive poll would pick it up within a minute anyway)
+    if (process.env.PIPELINE_ENABLED === 'true') {
+      try { enqueuePipeline(driveRes.data.id, 'upload'); } catch (e) { console.warn('[pipeline] enqueue failed:', e.message); }
+    }
 
     res.json({
       success: true,
@@ -1128,6 +1133,36 @@ app.get('/api/agent-notification', (req, res) => {
 });
 
 
+// ---------- Invoice pipeline (replaces the n8n workflow; see server/pipeline/service.js) ----------
+const PIPELINE_NOTIFICATIONS = {
+  excutedSucess: { type: 'success', endpoint: '/excutedSucess', message: 'Check the Bill, booking is complete.' },
+  notfound: { type: 'warning', endpoint: '/notfound', message: 'Bill not found or missing records in ERP.' },
+  agentError: { type: 'error', endpoint: '/agentError', message: 'Please Connect to the Developer API Key not Working' }
+};
+function setPipelineNotification(kind) {
+  const n = PIPELINE_NOTIFICATIONS[kind];
+  if (!n) return;
+  latestNotification = { id: Date.now() + Math.random().toString(36).substr(2, 5), ...n, timestamp: Date.now() };
+  console.log(`[pipeline] notification ${kind}`);
+}
+
+app.get('/api/pipeline/status', async (req, res) => {
+  try { res.json({ success: true, ...(await pipelineStatus()) }); } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+app.get('/api/pipeline/runs', async (req, res) => {
+  try { res.json({ success: true, runs: await listPipelineRuns(Math.min(500, Number(req.query.limit) || 50)) }); } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+app.get('/api/pipeline/runs/:fileId', async (req, res) => {
+  try { res.json({ success: true, run: await getPipelineRun(req.params.fileId) }); } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+// POST /api/pipeline/process/:fileId?force=1 — (re)process one Drive PDF
+app.post('/api/pipeline/process/:fileId', (req, res) => {
+  try {
+    const queued = enqueuePipeline(req.params.fileId, 'manual', { force: req.query.force === '1' || req.body?.force === true });
+    res.json({ success: true, queued });
+  } catch (e) { res.status(400).json({ success: false, error: e.message }); }
+});
+
 // Warm cache background runner with checksum diffing (eliminates redundant MySQL table drops & writes)
 let lastDataChecksum = null;
 
@@ -1165,6 +1200,13 @@ async function warmCacheBackground(force = false) {
     console.warn(`Background cache check failed: ${err.message}${causeMsg}`);
   }
 }
+
+initPipeline({
+  auth: oauth2Client,
+  folderId: DRIVE_FOLDER_ID,
+  notify: setPipelineNotification,
+  onDataChanged: () => warmCacheBackground(true)
+});
 
 // Start cache warming immediately on start-up
 warmCacheBackground(true);
