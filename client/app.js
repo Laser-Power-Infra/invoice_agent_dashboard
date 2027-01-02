@@ -870,6 +870,27 @@ function pick(...vals) {
   return undefined;
 }
 
+// The `array` column holds the invoice JSON. Older updates merged the client's
+// array string into the stored object under an `array` key, nesting the whole
+// previous JSON on every edit (rows grew to MBs and slowed every load). Drop the
+// nested copy: the top-level fields are what the dashboard reads and shows.
+function parseArrayJson(value) {
+  let obj = value;
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj); } catch (e) { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const { array: _nested, ...top } = obj;
+  return top;
+}
+
+// Cleaned array string for a raw record (unchanged when nothing was nested)
+function cleanRawArray(raw) {
+  if (!raw || typeof raw !== 'string' || raw.indexOf('"array"') === -1) return raw || '';
+  const obj = parseArrayJson(raw);
+  return obj ? JSON.stringify(obj) : raw;
+}
+
 // Convert API arrays/stringified columns to flat structured database objects
 function processRawData(data) {
   state.rawInvoices = data.invoices || [];
@@ -890,6 +911,7 @@ function processRawData(data) {
 
   // Process Invoices
   state.invoices = rawInvoices.map((inv, idx) => {
+    if (inv.array) inv.array = cleanRawArray(inv.array);
     let parsedArray = {};
     try {
       if (inv.array) {
@@ -1037,6 +1059,7 @@ function processRawData(data) {
 
   // Process Purchases
   state.purchases = rawPurchases.map((pur, idx) => {
+    if (pur.array) pur.array = cleanRawArray(pur.array);
     let parsedArray = {};
     try {
       if (pur.array) {
@@ -5203,6 +5226,7 @@ function formatToISTDateString(dateInput) {
 function patchSingleRecordInState(type, searchVal, updatedRecord) {
   if (!updatedRecord) return;
   const cleanVal = String(searchVal).trim().toLowerCase();
+  if (updatedRecord.array) updatedRecord.array = cleanRawArray(updatedRecord.array);
   let parsedArray = {};
   try {
     if (updatedRecord.array) parsedArray = JSON.parse(updatedRecord.array);

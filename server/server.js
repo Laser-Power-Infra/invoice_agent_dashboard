@@ -505,6 +505,20 @@ function cleanMySQLRows(rows) {
   });
 }
 
+// The `array` column holds the invoice JSON. Older updates merged the client's
+// array string into the stored object under an `array` key, nesting the whole
+// previous JSON on every edit (rows grew to MBs and slowed every load). Drop the
+// nested copy: the top-level fields are what the dashboard reads and shows.
+function parseArrayJson(value) {
+  let obj = value;
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj); } catch (e) { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const { array: _nested, ...top } = obj;
+  return top;
+}
+
 async function updateRecordInMySQL(sheetName, searchColumn, searchValue, updates) {
   let conn;
   const start = Date.now();
@@ -534,12 +548,13 @@ async function updateRecordInMySQL(sheetName, searchColumn, searchValue, updates
           [cleanSearchVal]
         );
         dbTracker.record('SELECT_SINGLE_ROW', 1);
-        if (existingRows && existingRows.length > 0 && existingRows[0].array) {
-          const arrObj = JSON.parse(existingRows[0].array);
-          Object.assign(arrObj, updates);
+        const { array: sentArray, ...fieldUpdates } = updates;
+        const existing = existingRows && existingRows.length > 0 ? parseArrayJson(existingRows[0].array) : null;
+        const sent = sentArray !== undefined ? parseArrayJson(sentArray) : null;
+        if (existing || sent) {
+          const arrObj = { ...(existing || {}), ...(sent || {}), ...fieldUpdates };
+          delete arrObj.array;
           validUpdates['array'] = JSON.stringify(arrObj);
-        } else if (validUpdates['array']) {
-          // If array string was passed in payload, use it directly
         }
       } catch (e) {
         console.warn('Could not update array JSON column in MySQL:', e.message);

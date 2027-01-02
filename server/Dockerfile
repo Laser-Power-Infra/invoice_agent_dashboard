@@ -35,6 +35,7 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY package*.json ./
 COPY server.js ./
 COPY pipeline ./pipeline
+COPY scripts ./scripts
 COPY credentials.json* ./
 COPY token.json* ./
 COPY .env* ./
