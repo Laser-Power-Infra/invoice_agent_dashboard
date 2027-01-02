@@ -4,6 +4,7 @@
 // SQL values are passed as parameters instead of n8n's string interpolation.
 import mysql from 'mysql2/promise';
 import { js42, js43, js47, js48, js52, js53, js54 } from './n8nCode.js';
+import { gstinChecksumOk } from './checks.js';
 
 let pool;
 export function erpPool() {
@@ -166,6 +167,8 @@ export async function runErp(invoice, { assist = false } = {}) {
     validation = runNode({ INTERLOCK: js43, PURCHASE: js48, SALES: js53 }[source], nodes, [invoice]);
     accounts = runNode({ INTERLOCK: js42, PURCHASE: js47, SALES: js52 }[source], nodes, [invoice]);
   }
+  // Extra check (not in n8n): the transporter name on the bill and its GSTIN must be the same party
+  if (validation) await partyGstinCheck(invoice, party, validation);
   // JS54 runs on the interlock ERP rows (item_name comes from the ERP), like n8n
   const expense = runNode(js54, nodes, source === 'INTERLOCK' ? nodeRows : [invoice]);
   return { source, party, keys, erpRows: rows, fixes, validation, accounts, expense, nodes, passed: !!validation && validation.status === 'PASS' };
@@ -186,4 +189,54 @@ export async function erpCandidates({ fos = [], codes = [] }) {
 export async function partyByGstin(gstin) {
   if (!gstin) return null;
   return (await q(`SELECT party_code, party_name, gstinno FROM party_db WHERE UPPER(REPLACE(gstinno,' ','')) = ? LIMIT 1`, [gstin]))[0] || null;
+}
+
+// ---- "Is this really absent from the ERP?" (rules-only NOT FOUND decision).
+// Besides the exact n8n lookup (classify), looks for ERP records whose code differs from a
+// printed code by ONE character (a digit OCR may have misread). Sale bills are numbered in
+// sequence, so such neighbours always exist: one only counts when it belongs to this bill,
+// i.e. its FO or its truck is also printed on the PDF. Any such record means the bill may
+// exist after all, and the caller must not conclude NOT FOUND without AI.
+export async function erpNearMiss(ids, billText) {
+  const pats = [...new Set(ids.map(norm))].slice(0, 25).flatMap(v => [...v].map((_, i) => v.slice(0, i) + '_' + v.slice(i + 1)));
+  if (!pats.length) return [];
+  const like = col => pats.map(() => `${NCOL(col)} LIKE ?`).join(' OR ');
+  const sql = [
+    `SELECT sale_bill_number AS v, freight_order AS fo, vehicle_no AS veh FROM sales_reg_data WHERE ${like('sale_bill_number')} OR ${like('freight_order')}`,
+    `SELECT voucher_no AS v, freight_order AS fo, vehicle_no AS veh FROM purchase_invoice_data_interlock WHERE ${like('freight_order')} OR ${like('voucher_no')}`,
+    `SELECT bill_number AS v, freight_order AS fo, vehicle_no AS veh FROM grn_data WHERE ${like('bill_number')} OR ${like('freight_order')}`
+  ].join(' UNION ALL ') + ' LIMIT 500';
+  const text = norm(billText || '');
+  const printed = new Set(ids.map(norm));
+  return (await q(sql, Array(6).fill(pats).flat()))
+    .filter(r => (r.fo && printed.has(norm(r.fo))) || (r.veh && norm(r.veh).length >= 6 && text.includes(norm(r.veh))))
+    .map(r => r.v);
+}
+
+// ---- Party name vs GSTIN. The GSTIN is looked up in party_db; if it belongs to another party
+// than the name printed on the bill, the bill FAILS (shown under "Failed" in the AI SUMMRY).
+const nameKey = v => cleanCompany(v).toUpperCase().replace(/\b(PVT|PRIVATE|LTD|LIMITED|CO|COMPANY|INDIA|THE|AND|M\/S)\b\.?/g, ' ').replace(/[^A-Z0-9 ]/g, ' ').split(/\s+/).filter(w => w.length > 1);
+function sameName(a, b) {
+  const x = nameKey(a), y = nameKey(b);
+  if (!x.length || !y.length) return false;
+  if (x.join('') === y.join('')) return true;
+  const hit = x.filter(w => y.some(z => z === w || (w.length >= 4 && (z.startsWith(w) || w.startsWith(z)))));
+  return hit.length / Math.min(x.length, y.length) >= 0.6;
+}
+async function partyGstinCheck(invoice, party, validation) {
+  const gst = String(invoice.transporter_gstin || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const name = invoice.transporter_name;
+  if (!gst || !name || !gstinChecksumOk(gst)) return;
+  const owner = await partyByGstin(gst);
+  validation.passed ||= []; validation.warnings ||= []; validation.failed ||= [];
+  if (!owner) {
+    validation.warnings.push({ check: 'Transporter GSTIN Not In Party Master', invoice_data: gst, erp_data: 'not found', note: 'GSTIN not in party_db, party name could not be confirmed' });
+    return;
+  }
+  const byName = party && party.party_code === owner.party_code;
+  const sameGst = party && String(party.gstinno || '').toUpperCase().replace(/[^A-Z0-9]/g, '') === gst;
+  if (byName || sameGst || sameName(name, owner.party_name)) { validation.passed.push('Party Name & GSTIN Matched'); return; }
+  validation.failed.push({ check: 'Party Name / GSTIN Mismatch', invoice_data: `${name} / ${gst}`, erp_data: `${owner.party_name} (${owner.party_code})`,
+    note: `GSTIN ${gst} belongs to ${owner.party_name}, not to ${name}` });
+  validation.status = 'FAILED';
 }

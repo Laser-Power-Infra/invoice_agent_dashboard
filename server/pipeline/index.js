@@ -2,7 +2,7 @@
 // layout-free generic extractor -> ERP validation. Only a bill that fails every
 // no-AI path is returned with needsAi=true (Gemini fallback).
 import { extractFromOcr } from './extract.js';
-import { runErp } from './erp.js';
+import { runErp, classify, erpNearMiss } from './erp.js';
 
 const copy = o => JSON.parse(JSON.stringify(o));
 
@@ -12,23 +12,76 @@ export async function processOcr(ocr) {
     const r = await extractFromOcr(ocr, { mode });
     const erp = r.data ? await runErp(copy(r.data), { assist: true }) : null;
     let ok = !!(r.complete && erp?.passed);
-    let extra = [];
+    let extra = [], crossFail = false;
     if (ok) {
       const data = erp.fixes?.length ? applyFixes(r.data, erp.fixes) : r.data;
       extra = erpCrossCheck(ocr, data, erp);
-      if (extra.some(x => x.fail)) ok = false;
+      if (extra.some(x => x.fail)) { ok = false; crossFail = true; }
       else if (extra.length) { r.data = data; erp.fixes = [...(erp.fixes || []), ...extra.map(x => x.fix)]; }
     }
     tries.push({ method: r.template, complete: r.complete, issues: [...r.issues, ...extra.filter(x => x.fail).map(x => x.fail)], erp_source: erp?.source, erp_failed: erp?.validation?.failed || [] });
-    return { r, erp, ok };
+    return { r, erp, ok, crossFail };
   };
-  let a = await attempt('auto');                       // template if known, else generic
+  const all = [await attempt('auto')];                 // template if known, else generic
+  let a = all[0];
   if (!a.ok && a.r.template && a.r.template !== 'generic') {
     const b = await attempt('generic');
+    all.push(b);
     if (b.ok) a = b;
   }
   const reason = a.ok ? null : tries.map(t => `${t.method}: ${[...t.issues, ...t.erp_failed.map(f => 'ERP ' + f.check)].join('; ') || 'ERP ' + t.erp_source}`).join(' || ');
-  return { data: a.erp?.fixes?.length ? applyFixes(a.r.data, a.erp.fixes) : a.r.data, method: a.ok ? `RULES:${a.r.template}` : null, needsAi: !a.ok, reason, erp: a.erp, tries };
+  const final = x => (x.erp?.fixes?.length ? applyFixes(x.r.data, x.erp.fixes) : x.r.data);
+  if (a.ok) return { data: final(a), method: `RULES:${a.r.template}`, needsAi: false, reason: null, decision: null, erp: a.erp, tries };
+
+  // No clean PASS. Gemini is only worth calling if its reading could change the outcome.
+  const d = await decideWithoutAi(ocr, all);
+  if (d) return { data: final(d.att), method: `RULES:${d.att.r.template}`, needsAi: false, reason, decision: d.decision, erp: d.att.erp, tries };
+  return { data: final(a), method: null, needsAi: true, reason, decision: null, erp: a.erp, tries };
+}
+
+// ---- outcomes the AI cannot change
+// FO numbers and LASER sale-bill codes in their exact printed formats
+const ID_RES = [/\bF[OP]\d{2}[A-Z0-9]-\d{5}\b/g, /\bL[A-Z]\d{2}Y-\d{5}\b/g, /\bWB\d{10}\b/g];
+const PLATE = /^[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{4}$/;
+function editDistance(a, b) {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return dp[a.length][b.length];
+}
+async function decideWithoutAi(ocr, attempts) {
+  // 1) NOT FOUND: the bill's identifiers are printed in exact format, the n8n lookup finds
+  //    none of them, and no ERP value is one character away from any of them.
+  //    Only the transporter's bill number is needed for the NOT FOUND sheet row.
+  const text = ocr.pages.map(p => p.lines.map(l => l.text).join('\n')).join('\n').toUpperCase();
+  const ids = new Set(ID_RES.flatMap(re => text.match(re) || []));
+  for (const t of attempts) for (const li of t.r.data?.line_items || []) for (const v of [li.our_invoice_number, li.gatepass_no, li.fo_no].flat()) if (v) ids.add(String(v));
+  const withBillNo = attempts.find(t => t.r.data?.invoice_number);
+  const interlock = [...ids].some(v => /^L[12]/.test(C(v)));
+  if (withBillNo && ids.size && !interlock && attempts.every(t => !t.erp || t.erp.source === 'NOT FOUND')) {
+    const codes = [...ids].map(C0), fos = codes.filter(v => /^F[0P]/.test(v));
+    if ((await classify({ codes, fos, is_interlock: 0, prefer_interlock: 0 })) === 'NOT FOUND' && !(await erpNearMiss([...ids], text)).length) {
+      withBillNo.erp = await runErp(copy(withBillNo.r.data));
+      if (withBillNo.erp.source === 'NOT FOUND') return { att: withBillNo, decision: `NOT FOUND without AI: ${[...ids].slice(0, 6).join(', ')}${ids.size > 6 ? '…' : ''} not in ERP` };
+    }
+  }
+  // 2) Confirmed mismatch: everything was read and is self-consistent (rows = total = amount in
+  //    words, GSTIN checksum, ERP LR cross-check), and the ONLY failures are truck numbers that
+  //    are valid plates and differ from the ERP plate in 2+ characters (not an OCR slip).
+  //    The n8n validation then gives the same FAIL that Gemini's reading would.
+  for (const t of attempts) {
+    const failed = t.erp?.validation?.failed || [];
+    if (!t.r.complete || !t.erp || t.erp.source === 'NOT FOUND' || !failed.length) continue;
+    if (t.crossFail) continue;
+    const data = t.erp.fixes?.length ? applyFixes(t.r.data, t.erp.fixes) : copy(t.r.data);
+    const extra = erpCrossCheck(ocr, data, t.erp);                  // LR + missing-row checks must pass too
+    if (extra.some(x => x.fail)) continue;
+    if (extra.length) t.erp.fixes = [...(t.erp.fixes || []), ...extra.map(x => x.fix)];
+    const solid = failed.every(f => f.check === 'Vehicle' && PLATE.test(C(f.invoice_data)) && editDistance(C(f.invoice_data), C(f.erp_data)) >= 2);
+    if (solid) return { att: t, decision: `ERP mismatch without AI: ${failed.map(f => `truck ${f.invoice_data} vs ERP ${f.erp_data}`).join('; ')}` };
+  }
+  return null;
 }
 
 function applyFixes(data, fixes) {

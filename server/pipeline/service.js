@@ -124,6 +124,7 @@ export async function processFile(fileId) {
       invoice = rules.data;
       erp = await runErp(copy(invoice));               // final data (after ERP-confirmed fixes) through the n8n nodes
       method = rules.method;
+      reason = rules.decision || null;                 // why Gemini was not needed although the bill did not PASS
     } else {
       reason = rules.reason;
       // 2) Gemini fallback, exactly like n8n

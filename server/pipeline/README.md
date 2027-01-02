@@ -6,6 +6,11 @@ Every new PDF in the Drive folder (or a dashboard upload) goes through:
 2. **Rules, no AI**: a transporter template if one matches (`templates/`), else the layout-free extractor (`generic.js`: label synonyms + ERP-guided row search).
 3. **Gate** (`checks.js`): required fields, row sum + ST = total, total = amount in words, GSTIN checksum, invoice-number year = invoice-date year.
 4. **ERP** (`erp.js`, `index.js`): the n8n validation code run verbatim (`n8nCode.js`), plus strict LR and missing-row checks.
+4b. **Decided without AI** (when reading the bill again could not change the result):
+   - **NOT FOUND**: the FO / sale-bill codes are printed in exact format, none is in the ERP, and no ERP record one character away belongs to this bill (same FO or truck).
+   - **FAIL**: every field was read and is self-consistent, and the only failures are truck numbers that differ from the ERP plate in 2+ characters.
+   Duplicate bills are never skipped; reprocess by hand with `POST /api/pipeline/process/:fileId?force=1`.
+4c. **Party name vs GSTIN** (extra check, rules and AI): if the bill's GSTIN belongs in `party_db` to a different party than the printed name, the bill FAILS ("Party Name / GSTIN Mismatch" under Failed in AI SUMMRY). A GSTIN missing from `party_db` is only a warning.
 5. **Gemini fallback** (`gemini.js`): only if step 3 or 4 fails. Same model and prompt as n8n (`geminiPrompt.txt`), then the same ERP checks.
 6. **Sheet rows** (`sheetRows.js`): the n8n "Append row" column expressions (`n8nSheets.json`) evaluated as-is.
 7. **Write** (`service.js`): `live` mode appends to the Sheet and sends the same notifications as n8n. Every run is logged to MySQL table `pipeline_runs`.
