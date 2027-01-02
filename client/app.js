@@ -2881,11 +2881,27 @@ async function pollAgentNotification() {
         lastSeenNotificationId = note.id;
         localStorage.setItem('last_seen_notification_id', note.id);
         showAgentNotificationToggle(note.type, note.message, note.id);
+        // A bill finished processing: the server sends this only after the bill is in the
+        // database, so pull the fresh data now and the ledgers update without a reload.
+        if (note.type === 'success' || note.type === 'warning') refreshAfterBillProcessed(note);
       }
     }
   } catch (e) {
     console.warn('Failed to poll agent notification:', e);
   }
+}
+
+// Silent background refresh after a processed bill (coalesces bursts of notifications)
+let billRefreshTimer = null;
+function refreshAfterBillProcessed(note) {
+  if (billRefreshTimer) clearTimeout(billRefreshTimer);
+  billRefreshTimer = setTimeout(async () => {
+    billRefreshTimer = null;
+    await fetchAndRefresh(false);
+    if (note.type === 'success') {
+      showToast(note.bill ? `Bill ${note.bill} added to the Purchase Ledger` : 'New bill added to the Purchase Ledger', 'success');
+    }
+  }, 500);
 }
 
 function showAgentNotificationToggle(type, message, id) {

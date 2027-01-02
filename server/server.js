@@ -1155,10 +1155,13 @@ const PIPELINE_NOTIFICATIONS = {
   notfound: { type: 'warning', endpoint: '/notfound', message: 'Bill not found or missing records in ERP.' },
   agentError: { type: 'error', endpoint: '/agentError', message: 'Please Connect to the Developer API Key not Working' }
 };
-function setPipelineNotification(kind) {
+function setPipelineNotification(kind, billNo) {
   const n = PIPELINE_NOTIFICATIONS[kind];
   if (!n) return;
-  latestNotification = { id: Date.now() + Math.random().toString(36).substr(2, 5), ...n, timestamp: Date.now() };
+  latestNotification = {
+    id: Date.now() + Math.random().toString(36).substr(2, 5), ...n, timestamp: Date.now(),
+    ...(billNo ? { bill: billNo, message: `${billNo}: ${n.message}` } : {})
+  };
   console.log(`[pipeline] notification ${kind}`);
 }
 
@@ -1217,11 +1220,31 @@ async function warmCacheBackground(force = false) {
   }
 }
 
+// Sync Sheets -> MySQL and resolve once rows appended *before this call* are in MySQL.
+// A sync already running may have read the sheet before the append, so callers wait for
+// a fresh one; callers arriving while one is queued share it.
+let dashboardSyncRunning = null;
+let dashboardSyncQueued = null;
+function syncDashboardNow() {
+  const start = () => {
+    const p = (async () => {
+      while (activeFetchPromise) { try { await activeFetchPromise; } catch (e) {} }
+      await warmCacheBackground(true);
+    })().finally(() => { if (dashboardSyncRunning === p) dashboardSyncRunning = null; });
+    dashboardSyncRunning = p;
+    return p;
+  };
+  if (dashboardSyncQueued) return dashboardSyncQueued;
+  if (!dashboardSyncRunning) return start();
+  dashboardSyncQueued = dashboardSyncRunning.catch(() => {}).then(() => { dashboardSyncQueued = null; return start(); });
+  return dashboardSyncQueued;
+}
+
 initPipeline({
   auth: oauth2Client,
   folderId: DRIVE_FOLDER_ID,
   notify: setPipelineNotification,
-  onDataChanged: () => warmCacheBackground(true)
+  onDataChanged: () => syncDashboardNow()
 });
 
 // ---------- ERP master data load (replaces the n8n workflow "Invoice Loading erp to db") ----------

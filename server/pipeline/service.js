@@ -158,8 +158,15 @@ export async function processFile(fileId) {
         if (done < 2) await appendRow(cfg.auth, rows.items.sheet, rows.items.row);
       }
       written = 2;
-      cfg.notify(rows.notFound ? 'notfound' : 'excutedSucess');
-      cfg.onDataChanged();
+      // Tell the dashboard only once the new rows are in its database, so the bill is
+      // already there when the browser refreshes on the notification. Runs in the
+      // background: the next PDF does not wait for the sync.
+      const kind = rows.notFound ? 'notfound' : 'excutedSucess';
+      const billNo = invoice.invoice_number || meta.name;
+      Promise.resolve()
+        .then(() => cfg.onDataChanged())
+        .catch(e => console.warn(`[pipeline] dashboard sync failed: ${e.message}`))
+        .finally(() => cfg.notify(kind, billNo));
     }
     await saveRun({ ...base, status: rows.notFound ? 'NOT_FOUND' : 'DONE', method, source: erp.source, validation_status: erp.validation?.status || null,
       invoice_number: invoice.invoice_number || null, fallback_reason: reason, sheet_written: written, error: rows.errors.length ? rows.errors.join('; ') : null,
