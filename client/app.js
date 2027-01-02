@@ -3527,6 +3527,11 @@ function buildNotFoundRow(bill, groupClass) {
       <button type="button" class="btn btn-secondary btn-xs reprocess-nf-btn" title="Process this PDF again (after the ERP has the FO / bill)"><i data-lucide="refresh-cw" style="width: 12px; height: 12px; display: inline-block; vertical-align: middle;"></i> Reprocess</button>
     </td>
   `;
+  tr.style.cursor = 'pointer';
+  tr.addEventListener('click', (e) => {
+    if (e.target.closest('a, button')) return;
+    openNotFoundDetails(bill);
+  });
   const btn = tr.querySelector('.reprocess-nf-btn');
   btn.addEventListener('click', async (e) => {
     e.stopPropagation();
@@ -3542,6 +3547,94 @@ function buildNotFoundRow(bill, groupClass) {
     }
   });
   return tr;
+}
+
+// Read-only details of a NOT FOUND bill: what the pipeline read from the PDF, with the
+// FO / bill ids that are missing in the ERP marked in red.
+function openNotFoundDetails(bill) {
+  document.getElementById('nf-detail-modal')?.remove();
+  const d = bill.details || {};
+  const items = bill.line_items || [];
+  const missing = new Set((bill.missing_ids || []).map(s => String(s).toUpperCase()));
+  const isMissing = v => v && missing.has(String(v).trim().toUpperCase());
+  const idCell = v => v
+    ? (isMissing(v) ? `<span style="color: var(--accent-red); font-weight: 700;" title="Not in ERP">${escapeHtml(v)} ✕</span>` : escapeHtml(v))
+    : '-';
+  const money = v => v ? formatCurrency(v) : '-';
+  const field = (label, value) => `
+    <div style="padding: 8px 10px; border: 1px solid var(--border-color, rgba(255,255,255,0.08)); border-radius: 6px;">
+      <div style="font-size: 0.7rem; opacity: 0.65; text-transform: uppercase; letter-spacing: 0.03em;">${label}</div>
+      <div style="font-weight: 600; margin-top: 2px; word-break: break-word;">${value || '-'}</div>
+    </div>`;
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.id = 'nf-detail-modal';
+  overlay.innerHTML = `
+    <div class="modal-container modal-lg">
+      <div class="modal-header">
+        <div class="modal-title-area">
+          <span class="badge" style="background: var(--accent-red); color: #fff;">NOT FOUND IN ERP</span>
+          <h2>Invoice: ${escapeHtml(bill.party_inv_no)}</h2>
+          <p>${escapeHtml(bill.party_name || 'Unknown party')}</p>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          ${bill.pdf_url ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(bill.pdf_url)}" target="_blank" rel="noopener"><i data-lucide="file-text" style="width: 12px; height: 12px;"></i> View PDF</a>` : ''}
+          <button type="button" class="btn-close-modal nf-close"><i data-lucide="x"></i></button>
+        </div>
+      </div>
+      <div class="modal-body" style="overflow: auto;">
+        <div style="padding: 10px 12px; border-radius: 6px; background: rgba(255, 77, 109, 0.08); border: 1px solid rgba(255, 77, 109, 0.35); color: var(--accent-red); margin-bottom: 14px; font-size: 0.85rem;">
+          <strong>Not in ERP:</strong> ${missing.size ? [...missing].map(escapeHtml).join(', ') : 'FO / bill'}
+          ${bill.reason ? `<div style="margin-top: 4px; opacity: 0.85; font-size: 0.78rem;">${escapeHtml(bill.reason)}</div>` : ''}
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; margin-bottom: 16px;">
+          ${field('Bill No.', escapeHtml(bill.party_inv_no))}
+          ${field('Bill Date', formatDateToDDMMYYYY(bill.party_inv_date))}
+          ${field('Party', escapeHtml(bill.party_name))}
+          ${field('Transporter GSTIN', escapeHtml(bill.transporter_gstin))}
+          ${field('PAN', escapeHtml(d.pan_number))}
+          ${field('Buyer', escapeHtml(d.buyer_name))}
+          ${field('FO Order No.', idCell(d.fo_order_number))}
+          ${field('To Place', escapeHtml(d.to_place_name))}
+          ${field('Item', escapeHtml(d.item_name))}
+          ${field('Bill Freight', money(bill.bill_freight_val))}
+          ${field('Taxable Value', money(d.taxable_value))}
+          ${field('CGST / SGST / IGST', [d.cgst_amount, d.sgst_amount, d.igst_amount].map(money).join(' / '))}
+          ${field('TDS', money(d.tds_value))}
+          ${field('Net Payable', money(bill.net_payable))}
+          ${field('File', escapeHtml(bill.file_name))}
+          ${field('Processed', bill.upload_date ? new Date(bill.upload_date).toLocaleString('en-IN') : '-')}
+        </div>
+        <h3 style="font-size: 0.95rem; margin: 0 0 8px;">Line items (${items.length})</h3>
+        ${items.length ? `
+        <div style="overflow-x: auto;">
+          <table class="data-table" style="width: 100%;">
+            <thead><tr><th>#</th><th>Date</th><th>FO No.</th><th>Our Invoice No.</th><th>LR No.</th><th>Truck No.</th><th>Description</th><th>Type</th><th class="text-right">Freight</th></tr></thead>
+            <tbody>
+              ${items.map((li, i) => `<tr>
+                <td>${i + 1}</td>
+                <td>${escapeHtml(li.date || '-')}</td>
+                <td>${idCell(li.fo_no)}</td>
+                <td>${idCell(li.our_invoice_number)}</td>
+                <td>${escapeHtml(li.lr_no || '-')}</td>
+                <td>${escapeHtml(li.truck_no || '-')}</td>
+                <td>${escapeHtml(li.description || '-')}</td>
+                <td>${escapeHtml(li.type || '-')}</td>
+                <td class="text-right">${money(li.freight)}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>` : `<p style="opacity: 0.7;">No line items were read from this PDF${bill.line_items ? '' : ' (reload the page to load them)'}.</p>`}
+      </div>
+    </div>`;
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
+  overlay.addEventListener('click', (e) => { if (e.target === overlay || e.target.closest('.nf-close')) close(); });
+  document.addEventListener('keydown', onKey);
+  document.body.appendChild(overlay);
+  lucide.createIcons();
+  requestAnimationFrame(() => overlay.classList.add('active'));
 }
 
 function renderReconciliation() {

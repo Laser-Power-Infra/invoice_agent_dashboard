@@ -538,6 +538,30 @@ function notFoundBill(run) {
     net_payable: Number(inv.net_payable) || 0,
     upload_date: run.processed_at ? new Date(run.processed_at).toISOString() : '',
     line_count: items.length,
+    // Read-only details for the "Not in ERP" view: what the pipeline read from the PDF.
+    details: {
+      transporter_name: inv.transporter_name || '',
+      pan_number: inv.pan_number || '',
+      buyer_name: inv.buyer_name || '',
+      to_place_name: inv.to_place_name || '',
+      item_name: inv.item_name || '',
+      fo_order_number: inv.fo_order_number || inv.fo_no || '',
+      taxable_value: Number(inv.taxable_value) || 0,
+      cgst_amount: Number(inv.cgst_amount) || 0,
+      sgst_amount: Number(inv.sgst_amount) || 0,
+      igst_amount: Number(inv.igst_amount) || 0,
+      tds_value: Number(inv.tds_value) || 0
+    },
+    line_items: items.slice(0, 200).map(li => ({
+      date: li.date || '',
+      truck_no: li.truck_no || '',
+      fo_no: li.fo_no || '',
+      our_invoice_number: li.our_invoice_number || '',
+      lr_no: li.lr_no || '',
+      description: li.description || '',
+      type: li.type || '',
+      freight: Number(li.freight) || 0
+    })),
     missing_ids: (() => {
       const all = [...ids];
       const erpLike = all.filter(id => ERP_ID_RES.some(re => { re.lastIndex = 0; return re.test(id); }));
