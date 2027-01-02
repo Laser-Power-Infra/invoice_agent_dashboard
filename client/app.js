@@ -3046,19 +3046,31 @@ function debounce(fn, waitMs = 200) {
   };
 }
 
+// Search text normaliser: case- and whitespace-insensitive, so a pasted " RTI/1881/26-27"
+// or "RTI / 1881 / 26-27" still finds RTI/1881/26-27.
+const searchNorm = (v) => String(v ?? '').toLowerCase().replace(/\s+/g, '');
+const matchesQuery = (q, ...fields) => !q || fields.some(f => searchNorm(f).includes(q));
+
+// Nothing matched locally: the bill may have been processed after this page loaded.
+// Pull fresh data once per search text; the ledgers re-render when it arrives.
+let lastServerSearch = '';
+function searchServerFallback(q) {
+  if (!q || q.length < 3 || q === lastServerSearch) return;
+  lastServerSearch = q;
+  fetchAndRefresh(false);
+}
+
 function renderInvoicesLedger() {
   const body = document.getElementById('invoices-table-body');
   body.innerHTML = '';
 
-  const query = document.getElementById('inv-filter-search').value.toLowerCase();
+  const query = searchNorm(document.getElementById('inv-filter-search').value);
   const party = document.getElementById('inv-filter-party').value;
   const vehicle = document.getElementById('inv-filter-vehicle').value;
   const division = document.getElementById('inv-filter-division').value;
 
   const filtered = state.invoices.filter(inv => {
-    const matchesSearch = String(inv.invoice_number || '').toLowerCase().includes(query) || 
-                          String(inv.party_name || '').toLowerCase().includes(query) ||
-                          String(inv.lorry_vehicle_no || '').toLowerCase().includes(query);
+    const matchesSearch = matchesQuery(query, inv.invoice_number, inv.party_name, inv.lorry_vehicle_no, inv.our_bill_no);
     const matchesParty = !party || inv.party_name === party;
     const matchesVehicle = !vehicle || inv.lorry_vehicle_no === vehicle;
     const matchesDivision = !division || inv.div_code === division;
@@ -3070,6 +3082,7 @@ function renderInvoicesLedger() {
 
   if (filtered.length === 0) {
     body.innerHTML = `<tr><td colspan="9" class="text-center text-muted">No invoices match selected search criteria.</td></tr>`;
+    searchServerFallback(query);
     return;
   }
 
@@ -3275,15 +3288,13 @@ function renderPurchasesLedger() {
   const body = document.getElementById('purchases-table-body');
   body.innerHTML = '';
 
-  const query = document.getElementById('pur-filter-search').value.toLowerCase();
+  const query = searchNorm(document.getElementById('pur-filter-search').value);
   const party = document.getElementById('pur-filter-party').value;
   const expense = document.getElementById('pur-filter-expense').value;
   const division = document.getElementById('pur-filter-division').value;
 
   const filtered = state.purchases.filter(pur => {
-    const matchesSearch = String(pur.party_inv_no || '').toLowerCase().includes(query) || 
-                          String(pur.party_name || '').toLowerCase().includes(query) ||
-                          String(pur.expense_acc_name || '').toLowerCase().includes(query);
+    const matchesSearch = matchesQuery(query, pur.party_inv_no, pur.party_name, pur.expense_acc_name, pur.present_our_invoice);
     const matchesParty = !party || pur.party_name === party;
     const matchesExpense = !expense || pur.expense_acc_name === expense;
     const matchesDivision = !division || pur.div_code === division;
@@ -3295,6 +3306,7 @@ function renderPurchasesLedger() {
 
   if (filtered.length === 0) {
     body.innerHTML = `<tr><td colspan="15" class="text-center text-muted">No purchases match selected search criteria.</td></tr>`;
+    searchServerFallback(query);
   }
 
   // Reset Select All Checkbox
@@ -3471,7 +3483,7 @@ function renderReconciliation() {
   const body = document.getElementById('reconciliation-table-body');
   body.innerHTML = '';
 
-  const search = document.getElementById('recon-search-input').value.toLowerCase();
+  const search = searchNorm(document.getElementById('recon-search-input').value);
   const reconData = calculateReconciliationData();
 
   // Count matrices for filters
@@ -3493,8 +3505,7 @@ function renderReconciliation() {
   const activeReconFilter = document.querySelector('.recon-filters .btn.active').id;
   
   const filtered = reconData.filter(r => {
-    const matchesSearch = String(r.invoice_number || '').toLowerCase().includes(search) || 
-                          String(r.party_name || '').toLowerCase().includes(search);
+    const matchesSearch = matchesQuery(search, r.invoice_number, r.party_name);
     
     if (!matchesSearch) return false;
     
