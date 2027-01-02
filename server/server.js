@@ -12,6 +12,7 @@ import mysql from 'mysql2/promise';
 import crypto from 'crypto';
 import zlib from 'zlib';
 import { initPipeline, enqueue as enqueuePipeline, pipelineStatus, listRuns as listPipelineRuns, getRun as getPipelineRun } from './pipeline/service.js';
+import { loadErpData, erpLoadStatus, TABLES as ERP_TABLES } from './pipeline/erpLoad.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
@@ -1222,6 +1223,30 @@ initPipeline({
   notify: setPipelineNotification,
   onDataChanged: () => warmCacheBackground(true)
 });
+
+// ---------- ERP master data load (replaces the n8n workflow "Invoice Loading erp to db") ----------
+// Sheets (FO ENGINE, GRN, SALES_REG_DATA, Purchase_invoice_data, Tranporter Master) -> ERP MySQL.
+// POST /api/erp/load            load every table (?tables=grn_data,fo_engine for some; ?dryRun=1 to only validate)
+// GET  /api/erp/load/status     running flag + last result
+// ERP_LOAD_INTERVAL_HOURS=N     also load automatically every N hours (off when unset)
+app.post('/api/erp/load', (req, res) => {
+  const tables = req.query.tables ? String(req.query.tables).split(',').map(t => t.trim()).filter(Boolean) : undefined;
+  const unknown = (tables || []).filter(t => !ERP_TABLES.some(d => d.table === t));
+  if (unknown.length) return res.status(400).json({ success: false, error: `Unknown table(s): ${unknown.join(', ')}` });
+  if (erpLoadStatus().running) return res.status(409).json({ success: false, error: 'An ERP load is already running' });
+  const apply = !(req.query.dryRun === '1' || req.query.dryRun === 'true');
+  loadErpData({ auth: oauth2Client, tables, apply, force: req.query.force === '1' }).catch(e => console.error('[erp-load]', e.message));
+  res.status(202).json({ success: true, started: true, apply, tables: tables || ERP_TABLES.map(d => d.table) });
+});
+app.get('/api/erp/load/status', (req, res) => res.json({ success: true, ...erpLoadStatus() }));
+
+const ERP_LOAD_HOURS = Number(process.env.ERP_LOAD_INTERVAL_HOURS || 0);
+if (ERP_LOAD_HOURS > 0 && process.env.ERP_MYSQL_HOST) {
+  setInterval(() => {
+    loadErpData({ auth: oauth2Client }).catch(e => console.error('[erp-load]', e.message));
+  }, Math.max(1, ERP_LOAD_HOURS) * 3600 * 1000);
+  console.log(`[erp-load] automatic load every ${ERP_LOAD_HOURS}h`);
+}
 
 // Start cache warming immediately on start-up
 warmCacheBackground(true);

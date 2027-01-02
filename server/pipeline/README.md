@@ -43,3 +43,28 @@ A bill that stops half-way never blocks the others. It is retried on its own:
 - `AI_ERROR` / `ERROR`: after 10, 20, 30... minutes, up to `PIPELINE_MAX_ATTEMPTS` (6) tries.
 
 In live mode the dashboard gets the n8n "API Key not Working" alert on the first failure. A retry never appends a Sheet row twice.
+
+## 8. ERP master data load (`erpLoad.js`)
+
+Replaces the n8n workflow "Invoice Loading erp to db" (it crashed on the 32k-row GRN sheet
+after emptying `grn_data`). Reads the sheets of `N8n_ALL INVOICE DETAILS` and loads:
+
+| Table | Sheet | Row kept only if |
+|---|---|---|
+| `fo_engine` | FO ENGINE | FO number, FO date and **Qty Lift** present |
+| `grn_data` | GRN | GRN number and GRN date present |
+| `sales_reg_data` | SALES_REG_DATA | sale bill number and date present |
+| `purchase_invoice_data_interlock` | Purchase_invoice_data | voucher no. and date present |
+| `party_db` | Tranporter Master | ACC CODE and ACC NAME present |
+
+- Only the listed columns are loaded (plus `waybill_number`, `freight_order_rate`, `gstinno`,
+  `country`, which the invoice checks read). Values are read unformatted, so the GRN sheet's
+  date-formatted quantities load as numbers. Dates are stored as `yyyy-mm-dd`.
+- Dated tables keep the previous and current financial year (from 1 April of the previous FY).
+  Exact duplicate rows are dropped; item rows of one bill are all kept.
+- Each table loads into `<table>_new` and is swapped in with one `RENAME TABLE`; on any error
+  the live table stays as it was. A load below 50% of the live row count is refused (`--force`).
+
+Run: `node scripts/loadErpData.js` (dry run), `--apply` to load, optionally table names.
+API: `POST /api/erp/load` (`?tables=grn_data`, `?dryRun=1`), `GET /api/erp/load/status`.
+Automatic: `ERP_LOAD_INTERVAL_HOURS=24` in `.env`.
