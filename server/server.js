@@ -480,12 +480,25 @@ async function loadDataFromMySQL() {
       purchases = cleanMySQLRows(rows);
     }
     
+    let notFound = [];
+    if (tableNames.includes('pipeline_runs')) {
+      try {
+        const [rows] = await conn.query(
+          `SELECT file_id, file_name, pdf_url, invoice_number, invoice_json, fallback_reason, processed_at
+           FROM pipeline_runs WHERE status = 'NOT_FOUND' AND mode = 'live' ORDER BY processed_at DESC LIMIT 1000`);
+        notFound = rows.map(notFoundBill);
+      } catch (e) {
+        console.warn('Could not read NOT FOUND bills:', e.message);
+      }
+    }
+
     dbTracker.record('SELECT_ALL_TABLES', Date.now() - start);
 
     localDbMemoryCache = {
       success: true,
       invoices,
-      purchases
+      purchases,
+      not_found: notFound
     };
     localDbMemoryCacheTime = now;
 
@@ -496,6 +509,42 @@ async function loadDataFromMySQL() {
   } finally {
     if (conn) conn.release();
   }
+}
+
+// A bill the invoice pipeline marked NOT FOUND (its FO / sale bill / voucher is not in
+// the ERP), shaped for the Purchase Ledger. missing_ids lists the ERP ids printed on the
+// bill, none of which the ERP has.
+const ERP_ID_RES = [/\bF[OP]\d{2}[A-Z0-9]-\d{5}\b/g, /\bL[A-Z]\d{2}Y-\d{5}\b/g, /\bWB\d{10}\b/g];
+function notFoundBill(run) {
+  let inv = {};
+  try { inv = JSON.parse(run.invoice_json || '{}') || {}; } catch (e) {}
+  const items = Array.isArray(inv.line_items) ? inv.line_items : [];
+  const ids = new Set();
+  const add = v => { const s = String(v || '').trim().toUpperCase(); if (s) ids.add(s); };
+  items.forEach(li => { add(li.fo_no); add(li.our_invoice_number); });
+  add(inv.fo_no); add(inv.fo_order_number);
+  const reason = String(run.fallback_reason || '');
+  ERP_ID_RES.forEach(re => (reason.match(re) || []).forEach(add));
+  const sum = items.reduce((t, li) => t + (Number(li.freight) || 0), 0);
+  return {
+    file_id: run.file_id,
+    file_name: run.file_name,
+    pdf_url: run.pdf_url || '',
+    party_inv_no: run.invoice_number || inv.invoice_number || run.file_name || '',
+    party_inv_date: inv.invoice_date || '',
+    party_name: inv.party_name || inv.transporter_name || '',
+    transporter_gstin: inv.transporter_gstin || '',
+    bill_freight_val: Number(inv.bill_freight_val) || sum || 0,
+    net_payable: Number(inv.net_payable) || 0,
+    upload_date: run.processed_at ? new Date(run.processed_at).toISOString() : '',
+    line_count: items.length,
+    missing_ids: (() => {
+      const all = [...ids];
+      const erpLike = all.filter(id => ERP_ID_RES.some(re => { re.lastIndex = 0; return re.test(id); }));
+      return erpLike.length ? erpLike : all;
+    })(),
+    reason
+  };
 }
 
 function cleanMySQLRows(rows) {

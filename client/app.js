@@ -6,6 +6,7 @@ import { defaultData } from './data.js';
 let state = {
   invoices: [],
   purchases: [],
+  notFoundBills: [], // bills the pipeline marked NOT FOUND (FO / sale bill not in ERP); display only
   rawInvoices: [],
   rawPurchases: [],
   uploadedPdfs: [],
@@ -583,6 +584,7 @@ function saveProcessedStateToIDB() {
     idbSet('processed_state', {
       invoices: state.invoices,
       purchases: state.purchases,
+      notFoundBills: state.notFoundBills,
       dashboardStats: state.dashboardStats,
       savedAt: Date.now()
     });
@@ -599,6 +601,7 @@ async function restoreProcessedStateFromIDB() {
 
   state.invoices = cached.invoices;
   state.purchases = cached.purchases;
+  state.notFoundBills = Array.isArray(cached.notFoundBills) ? cached.notFoundBills : [];
   if (cached.dashboardStats && cached.dashboardStats.invoiceCount) {
     state.dashboardStats = cached.dashboardStats;
   } else {
@@ -893,6 +896,9 @@ function cleanRawArray(raw) {
 
 // Convert API arrays/stringified columns to flat structured database objects
 function processRawData(data) {
+  state.notFoundBills = (Array.isArray(data.not_found) ? data.not_found : []).map(b => ({
+    ...b, id: 'nf_' + b.file_id, _notFound: true, missing_ids: Array.isArray(b.missing_ids) ? b.missing_ids : []
+  }));
   state.rawInvoices = data.invoices || [];
   state.rawPurchases = data.purchases || [];
 
@@ -3302,9 +3308,15 @@ function renderPurchasesLedger() {
     return matchesSearch && matchesParty && matchesExpense && matchesDivision;
   });
 
-  document.getElementById('purchase-results-count').textContent = `Showing ${filtered.length} of ${state.purchases.length} purchases`;
+  // NOT FOUND bills (not in the ERP) are listed alongside, marked; they are never exported
+  const notFoundShown = (expense || division) ? [] : (state.notFoundBills || []).filter(b =>
+    matchesQuery(query, b.party_inv_no, b.party_name, b.file_name, ...(b.missing_ids || [])) &&
+    (!party || b.party_name === party));
 
-  if (filtered.length === 0) {
+  document.getElementById('purchase-results-count').textContent = `Showing ${filtered.length} of ${state.purchases.length} purchases` +
+    (notFoundShown.length ? ` + ${notFoundShown.length} not found in ERP` : '');
+
+  if (filtered.length === 0 && notFoundShown.length === 0) {
     body.innerHTML = `<tr><td colspan="15" class="text-center text-muted">No purchases match selected search criteria.</td></tr>`;
     searchServerFallback(query);
   }
@@ -3315,7 +3327,7 @@ function renderPurchasesLedger() {
   updateSelectedExportButtonVisibility('purchase');
 
   let lastDate = null;
-  const sortedFiltered = sortByUploadDate(filtered);
+  const sortedFiltered = sortByUploadDate([...filtered, ...notFoundShown]);
 
   const appendRow = (pur) => {
     const rawDate = pur.upload_date || '';
@@ -3384,6 +3396,11 @@ function renderPurchasesLedger() {
       }
       
       body.appendChild(dividerTr);
+    }
+
+    if (pur._notFound) {
+      body.appendChild(buildNotFoundRow(pur, groupClass));
+      return;
     }
 
     const tr = document.createElement('tr');
@@ -3477,6 +3494,54 @@ function renderPurchasesLedger() {
   };
 
   lazyRenderRows(body, sortedFiltered, appendRow, 'purchases', 16);
+}
+
+// Purchase Ledger row for a bill the pipeline marked NOT FOUND: its FO / sale bill is not
+// in the ERP, so it has no purchase entry yet. Shows the missing ids, the PDF and a
+// Reprocess button (use it once the ERP has the data).
+function buildNotFoundRow(bill, groupClass) {
+  const tr = document.createElement('tr');
+  tr.className = 'not-found-row ' + groupClass;
+  tr.style.backgroundColor = 'rgba(255, 77, 109, 0.06)';
+  tr.style.borderLeft = '4px dashed var(--accent-red)';
+  const ids = bill.missing_ids || [];
+  const shownIds = ids.slice(0, 4).map(escapeHtml).join(', ') + (ids.length > 4 ? ` +${ids.length - 4} more` : '');
+  tr.title = ids.length ? `Not in ERP: ${ids.join(', ')}` : 'FO / bill not found in ERP';
+  tr.innerHTML = `
+    <td style="text-align: center;"><i data-lucide="alert-octagon" style="width: 14px; height: 14px; color: var(--accent-red);"></i></td>
+    <td><strong>${escapeHtml(bill.party_inv_no)}</strong></td>
+    <td>${formatDateToDDMMYYYY(bill.party_inv_date)}</td>
+    <td>${escapeHtml(bill.party_name || '-')}</td>
+    <td colspan="5">
+      <span style="display: inline-block; padding: 2px 8px; border-radius: 10px; background: var(--accent-red); color: #fff; font-size: 0.7rem; font-weight: 700; letter-spacing: 0.02em;">NOT FOUND IN ERP</span>
+      <span style="margin-left: 6px; font-size: 0.78rem; color: var(--accent-red);">${ids.length ? `FO / bill not in ERP: ${shownIds}` : 'FO / bill not in ERP'}</span>
+    </td>
+    <td class="text-right">${bill.bill_freight_val ? formatCurrency(bill.bill_freight_val) : '-'}</td>
+    <td class="text-right">${bill.net_payable ? formatCurrency(bill.net_payable) : '-'}</td>
+    <td class="text-right">-</td>
+    <td>-</td>
+    <td>-</td>
+    <td>-</td>
+    <td>
+      ${bill.pdf_url ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(bill.pdf_url)}" target="_blank" rel="noopener" style="color: var(--accent-red); border-color: rgba(255, 77, 109, 0.4); font-weight: 600;"><i data-lucide="file-text" style="width: 12px; height: 12px; display: inline-block; vertical-align: middle;"></i> View PDF</a>` : ''}
+      <button type="button" class="btn btn-secondary btn-xs reprocess-nf-btn" title="Process this PDF again (after the ERP has the FO / bill)"><i data-lucide="refresh-cw" style="width: 12px; height: 12px; display: inline-block; vertical-align: middle;"></i> Reprocess</button>
+    </td>
+  `;
+  const btn = tr.querySelector('.reprocess-nf-btn');
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    btn.disabled = true;
+    try {
+      const res = await safeFetch(`${SERVER_BASE_URL}/api/pipeline/process/${encodeURIComponent(bill.file_id)}?force=1`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) throw new Error(data.error || `Server returned ${res.status}`);
+      showToast(`Reprocessing ${bill.party_inv_no}. The ledger updates when it finishes.`, 'success');
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`Could not reprocess ${bill.party_inv_no}: ${err.message}`, 'error');
+    }
+  });
+  return tr;
 }
 
 function renderReconciliation() {
